@@ -29,8 +29,8 @@ var (
 	ErrServerOverloaded = NewError(-32000, "JSON RPC overloaded")
 	// ErrUnknown should be used for all non coded errors.
 	ErrUnknown = NewError(codeUnknown, "JSON RPC unknown error")
-	// ErrServerClosing is returned for calls that arrive while the server is closing. In ACP, -32002 to -32004 have
-	// other meanings.
+	// ErrServerClosing is returned for calls that arrive while the server is closing. Its code is one that
+	// protocols on top of JSON-RPC leave alone: -32002 is "not initialized" in LSP and "resource not found" in MCP and ACP.
 	ErrServerClosing = NewError(-32099, "JSON RPC server is closing")
 	// ErrClientClosing is returned for calls initiated while the client is closing. It never comes from the peer, so it
 	// isn't a WireError, whose code could be taken for one of the peer's.
@@ -63,9 +63,9 @@ type wireResponse struct {
 // wireIncoming decodes any incoming message. Members are raw so a missing
 // member can be told apart from an explicit null.
 type wireIncoming struct {
-	RPCVersion *string         `json:"jsonrpc"`
+	RPCVersion json.RawMessage `json:"jsonrpc"`
 	ID         json.RawMessage `json:"id"`
-	Method     *string         `json:"method"`
+	Method     json.RawMessage `json:"method"`
 	Params     json.RawMessage `json:"params"`
 	Result     json.RawMessage `json:"result"`
 	Error      json.RawMessage `json:"error"`

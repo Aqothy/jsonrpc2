@@ -5,6 +5,7 @@
 package jsonrpc2
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,11 +54,19 @@ func parseNumberID(s string) (ID, error) {
 
 // MarshalJSON implements json.Marshaler.
 func (id ID) MarshalJSON() ([]byte, error) {
-	return json.Marshal(id.value)
+	switch v := id.value.(type) {
+	case nil:
+		return []byte("null"), nil
+	case int64:
+		return strconv.AppendInt(nil, v, 10), nil
+	default:
+		return json.Marshal(v)
+	}
 }
 
 // UnmarshalJSON implements json.Unmarshaler.
 func (id *ID) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
 	if string(data) == "null" {
 		*id = ID{}
 		return nil
@@ -192,25 +201,19 @@ func toWireError(err error) *WireError {
 		// no error, the response is complete
 		return nil
 	}
-	if err, ok := err.(*WireError); ok {
+	if w, ok := err.(*WireError); ok {
 		// already a wire error, just use it
-		return err
+		return w
 	}
-	result := &WireError{Code: wireErrorCode(ErrUnknown), Message: err.Error()}
+	result := &WireError{Code: codeUnknown, Message: err.Error()}
 	var wrapped *WireError
-	if errors.As(err, &wrapped) {
-		// looks inside error and if it finds a wrapped WireError, it uses the code from it
+	if errors.As(err, &wrapped) && wrapped != nil {
+		// Preserve the wrapped WireError's code and structured data while
+		// keeping the outer error's message.
 		result.Code = wrapped.Code
+		result.Data = wrapped.Data
 	}
 	return result
-}
-
-func wireErrorCode(err error) int64 {
-	var wire *WireError
-	if errors.As(err, &wire) {
-		return wire.Code
-	}
-	return 0
 }
 
 func EncodeMessage(msg Message) ([]byte, error) {
@@ -238,12 +241,15 @@ func DecodeMessage(data []byte) (Message, error) {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) {
 			// Valid JSON, but not a message object (e.g. a batch array).
-			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+			return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrParse, err)
+		return nil, fmt.Errorf("%w: %w", ErrParse, err)
 	}
-	if msg.RPCVersion != nil && *msg.RPCVersion != RPCVersion {
-		return nil, fmt.Errorf("%w: version tag %q, expected %q", ErrInvalidRequest, *msg.RPCVersion, RPCVersion)
+	if len(msg.RPCVersion) > 0 && string(msg.RPCVersion) != `"2.0"` {
+		var ver string
+		if msg.RPCVersion[0] != '"' || json.Unmarshal(msg.RPCVersion, &ver) != nil || ver != RPCVersion {
+			return nil, fmt.Errorf("%w: invalid version tag %s", ErrInvalidRequest, msg.RPCVersion)
+		}
 	}
 	var id ID
 	var idErr error
@@ -251,11 +257,15 @@ func DecodeMessage(data []byte) (Message, error) {
 		idErr = id.UnmarshalJSON(msg.ID)
 	}
 
-	if msg.Method != nil {
-		if idErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrParse, idErr)
+	if len(msg.Method) > 0 {
+		var method string
+		if msg.Method[0] != '"' || json.Unmarshal(msg.Method, &method) != nil {
+			return nil, fmt.Errorf("%w: invalid method %s", ErrInvalidRequest, msg.Method)
 		}
-		return &Request{ID: id, Method: *msg.Method, Params: msg.Params}, nil
+		if idErr != nil {
+			return nil, idErr
+		}
+		return &Request{ID: id, Method: method, Params: msg.Params}, nil
 	}
 
 	if msg.ID == nil && msg.Result == nil && msg.Error == nil {
@@ -266,11 +276,11 @@ func DecodeMessage(data []byte) (Message, error) {
 	switch {
 	case idErr != nil:
 		resp.ID = ID{}
-		resp.Error = fmt.Errorf("%w: response id: %v", ErrInvalidRequest, idErr)
+		resp.Error = fmt.Errorf("%w: response id: %w", ErrInvalidRequest, idErr)
 	case len(msg.Error) > 0 && string(msg.Error) != "null":
 		var wireErr WireError
 		if err := json.Unmarshal(msg.Error, &wireErr); err != nil {
-			resp.Error = fmt.Errorf("%w: malformed response error: %v", ErrInvalidRequest, err)
+			resp.Error = fmt.Errorf("%w: malformed response error: %w", ErrInvalidRequest, err)
 		} else {
 			resp.Error = &wireErr
 		}

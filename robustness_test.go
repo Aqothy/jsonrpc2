@@ -304,3 +304,58 @@ func TestLateResponseToCallRetiredByCloseIsDropped(t *testing.T) {
 		t.Fatalf("unexpected internal error: %v", err)
 	}
 }
+
+func TestDecodeEdgeCasesAndCodec(t *testing.T) {
+	for _, raw := range []string{
+		`null`,
+		`{"jsonrpc":null,"id":1,"method":"x"}`,
+		`{"jsonrpc":123,"id":1,"method":"x"}`,
+		`{"jsonrpc":"1.0","id":1,"method":"x"}`,
+		`{"jsonrpc":"2.0","id":1,"method":null}`,
+		`{"jsonrpc":"2.0","id":1,"method":123}`,
+	} {
+		if msg, err := jsonrpc2.DecodeMessage([]byte(raw)); !errors.Is(err, jsonrpc2.ErrInvalidRequest) {
+			t.Errorf("DecodeMessage(%s) = (%#v, %v), want ErrInvalidRequest", raw, msg, err)
+		}
+	}
+
+	// Empty method is still a request; large int64 IDs (> 2^53) round-trip exactly.
+	call, err := jsonrpc2.NewCall(jsonrpc2.Int64ID(9007199254740993), "", map[string]string{"k": "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := jsonrpc2.EncodeMessage(call)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := jsonrpc2.DecodeMessage(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req, ok := decoded.(*jsonrpc2.Request); !ok || req.ID != call.ID || req.Method != "" {
+		t.Fatalf("decoded = %#v, want exact round-trip", decoded)
+	}
+
+	// Wrapped WireError preserves Code and Data; WireError.Is is nil-safe.
+	base := &jsonrpc2.WireError{Code: -32042, Message: "base", Data: json.RawMessage(`{"k":"v"}`)}
+	resp, _ := jsonrpc2.NewResponse(jsonrpc2.Int64ID(1), nil, errors.Join(errors.New("outer"), base))
+	wire, _ = jsonrpc2.EncodeMessage(resp)
+	gotResp := mustDecode(t, wire).(*jsonrpc2.Response)
+	var gotWire *jsonrpc2.WireError
+	if !errors.As(gotResp.Error, &gotWire) || gotWire.Code != -32042 || string(gotWire.Data) != `{"k":"v"}` {
+		t.Fatalf("decoded error = %#v, want code -32042 with data", gotResp.Error)
+	}
+	var nilWire *jsonrpc2.WireError
+	if nilWire.Is(jsonrpc2.ErrParse) || errors.Is(jsonrpc2.ErrParse, nilWire) {
+		t.Fatal("nil WireError matched ErrParse")
+	}
+}
+
+func mustDecode(t *testing.T, data []byte) jsonrpc2.Message {
+	t.Helper()
+	msg, err := jsonrpc2.DecodeMessage(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msg
+}
