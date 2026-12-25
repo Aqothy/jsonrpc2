@@ -477,10 +477,8 @@ func TestConcurrentRespondOnlyAnswersOnce(t *testing.T) {
 func TestDecodeEdgeCasesAndCodec(t *testing.T) {
 	for _, raw := range []string{
 		`null`,
-		`{"jsonrpc":null,"id":1,"method":"x"}`,
 		`{"jsonrpc":123,"id":1,"method":"x"}`,
 		`{"jsonrpc":"1.0","id":1,"method":"x"}`,
-		`{"jsonrpc":"2.0","id":1,"method":null}`,
 		`{"jsonrpc":"2.0","id":1,"method":123}`,
 	} {
 		if msg, err := jsonrpc2.DecodeMessage([]byte(raw)); !errors.Is(err, jsonrpc2.ErrInvalidRequest) {

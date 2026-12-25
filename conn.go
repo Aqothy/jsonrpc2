@@ -150,11 +150,6 @@ func (c *Connection) CallThen(ctx context.Context, method string, params any, on
 		return ac
 	}
 
-	if err := ctx.Err(); err != nil {
-		ac.retire(&Response{ID: id, Error: err})
-		return ac
-	}
-
 	c.updateInFlight(func(s *inFlightState) {
 		err = s.shouldShutDown(ErrClientClosing)
 		if err != nil {
@@ -365,9 +360,6 @@ func (c *Connection) handleAsync() {
 				req = s.handlerQueue[0]
 				s.handlerQueue[0] = nil
 				s.handlerQueue = s.handlerQueue[1:]
-				if len(s.handlerQueue) == 0 {
-					s.handlerQueue = nil
-				}
 			} else {
 				s.handlerRunning = false
 			}

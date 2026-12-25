@@ -5,7 +5,6 @@
 package jsonrpc2
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,7 +65,6 @@ func (id ID) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON implements json.Unmarshaler.
 func (id *ID) UnmarshalJSON(data []byte) error {
-	data = bytes.TrimSpace(data)
 	if string(data) == "null" {
 		*id = ID{}
 		return nil
@@ -245,11 +243,8 @@ func DecodeMessage(data []byte) (Message, error) {
 		}
 		return nil, fmt.Errorf("%w: %w", ErrParse, err)
 	}
-	if len(msg.RPCVersion) > 0 && string(msg.RPCVersion) != `"2.0"` {
-		var ver string
-		if msg.RPCVersion[0] != '"' || json.Unmarshal(msg.RPCVersion, &ver) != nil || ver != RPCVersion {
-			return nil, fmt.Errorf("%w: invalid version tag %s", ErrInvalidRequest, msg.RPCVersion)
-		}
+	if msg.RPCVersion != nil && *msg.RPCVersion != RPCVersion {
+		return nil, fmt.Errorf("%w: version tag %q, expected %q", ErrInvalidRequest, *msg.RPCVersion, RPCVersion)
 	}
 	var id ID
 	var idErr error
@@ -257,15 +252,11 @@ func DecodeMessage(data []byte) (Message, error) {
 		idErr = id.UnmarshalJSON(msg.ID)
 	}
 
-	if len(msg.Method) > 0 {
-		var method string
-		if msg.Method[0] != '"' || json.Unmarshal(msg.Method, &method) != nil {
-			return nil, fmt.Errorf("%w: invalid method %s", ErrInvalidRequest, msg.Method)
-		}
+	if msg.Method != nil {
 		if idErr != nil {
 			return nil, idErr
 		}
-		return &Request{ID: id, Method: method, Params: msg.Params}, nil
+		return &Request{ID: id, Method: *msg.Method, Params: msg.Params}, nil
 	}
 
 	if msg.ID == nil && msg.Result == nil && msg.Error == nil {

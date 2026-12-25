@@ -63,9 +63,9 @@ type wireResponse struct {
 // wireIncoming decodes any incoming message. Members are raw so a missing
 // member can be told apart from an explicit null.
 type wireIncoming struct {
-	RPCVersion json.RawMessage `json:"jsonrpc"`
+	RPCVersion *string         `json:"jsonrpc"`
 	ID         json.RawMessage `json:"id"`
-	Method     json.RawMessage `json:"method"`
+	Method     *string         `json:"method"`
 	Params     json.RawMessage `json:"params"`
 	Result     json.RawMessage `json:"result"`
 	Error      json.RawMessage `json:"error"`
