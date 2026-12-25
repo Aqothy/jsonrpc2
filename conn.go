@@ -181,7 +181,7 @@ func (c *Connection) CallThen(ctx context.Context, method string, params any, on
 // Retire is useful when the caller has abandoned a call, usually because its
 // Await context was canceled, and does not want connection shutdown to wait for
 // a response that is no longer useful. If the peer later sends the real
-// response, the connection will treat it as an unexpected response.
+// response, the connection drops it.
 func (c *Connection) Retire(ac *PendingCall, err error) {
 	if ac == nil {
 		return
@@ -192,6 +192,12 @@ func (c *Connection) Retire(ac *PendingCall, err error) {
 			ac.retire(&Response{ID: ac.id, Error: err})
 		}
 	})
+}
+
+// issued reports whether id is that of a call this connection has made.
+func (c *Connection) issued(id ID) bool {
+	n, ok := id.value.(int64)
+	return ok && n > 0 && n <= c.seq.Load()
 }
 
 // Responds to an incoming call.
@@ -434,7 +440,9 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 					ac.onResponse(msg)
 				}
 				ac.retire(msg)
-			} else {
+			} else if !c.issued(msg.ID) {
+				// An answer to a call that Retire gave up on is no error. Which those are isn't kept: in some
+				// protocols, such as MCP, a cancelled call gets no answer, so the list would only grow.
 				if msg.Error != nil {
 					c.internalErrorf("received error response for unknown request ID %v: %v", msg.ID, msg.Error)
 				} else {

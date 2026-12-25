@@ -13,6 +13,7 @@ import (
 	"net"
 	"path"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -566,6 +567,66 @@ func TestRetireAllowsCloseAfterCanceledAwait(t *testing.T) {
 		t.Fatalf("Await() = %v, want context.Canceled", err)
 	}
 	assertCompletes(t, conn.Close)
+}
+
+// The peer may answer a call before it hears that the caller gave up, which is no error. An answer to a call that was
+// never made is one.
+func TestLateAnswerToRetiredCallIsDropped(t *testing.T) {
+	reported := make(chan error, 3)
+	reads := make(chan streamReadResult, 3)
+	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+		Reader:          &streamChannelReader{ch: reads},
+		Writer:          discardWriter{},
+		Closer:          noopCloser{},
+		OnInternalError: func(err error) { reported <- err },
+	})
+	call := conn.Call(context.Background(), "slow", nil)
+	conn.Retire(call, context.Canceled)
+	reads <- streamReadResult{msg: &jsonrpc2.Response{ID: call.ID(), Error: errors.New("late")}}
+	reads <- streamReadResult{msg: &jsonrpc2.Response{ID: jsonrpc2.Int64ID(2), Error: errors.New("never called")}}
+	reads <- streamReadResult{err: io.EOF}
+	if err := conn.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	close(reported)
+	var got []string
+	for err := range reported {
+		got = append(got, err.Error())
+	}
+	if len(got) != 1 || !strings.Contains(got[0], "never called") {
+		t.Fatalf("reported %q, want only the answer to no call", got)
+	}
+}
+
+// A peer needn't answer a call that was cancelled, so a long connection must not keep anything for it.
+func TestRetiredCallsAreNotKept(t *testing.T) {
+	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+		Reader: &streamChannelReader{ch: make(chan streamReadResult)},
+		Writer: discardWriter{},
+		Closer: noopCloser{},
+	})
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	for range 50_000 {
+		conn.Retire(conn.Call(context.Background(), "slow", nil), context.Canceled)
+	}
+	if after := heap(); after > before+1<<20 {
+		t.Errorf("%d bytes are kept for calls that are over", after-before)
+	}
+	runtime.KeepAlive(conn)
+}
+
+// ErrClientClosing never comes from the peer, so it has no code that could be taken for one of the peer's.
+func TestClientClosingIsNoWireError(t *testing.T) {
+	var wire *jsonrpc2.WireError
+	if errors.As(jsonrpc2.ErrClientClosing, &wire) {
+		t.Fatalf("it has code %d", wire.Code)
+	}
 }
 
 func TestCloseStillPreemptsNotifications(t *testing.T) {

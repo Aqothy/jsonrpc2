@@ -133,11 +133,14 @@ func TestHandlersRunInOrderUntilAsync(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(releaseFirst)
-	if msg := peer.receive(t); msg["result"] != "second" {
-		t.Fatalf("first response = %v, want the second call to finish first", msg)
+	// The first returned only because the second ran meanwhile. Which of them answers first is open.
+	got := map[any]any{}
+	for range 2 {
+		msg := peer.receive(t)
+		got[msg["id"]] = msg["result"]
 	}
-	if msg := peer.receive(t); msg["result"] != "first" {
-		t.Fatalf("second response = %v, want first", msg)
+	if got[float64(1)] != "first" || got[float64(2)] != "second" {
+		t.Fatalf("responses = %v", got)
 	}
 }
 
@@ -258,5 +261,46 @@ func TestCallThenRunsBeforeTheNextMessage(t *testing.T) {
 	}
 	if err := <-awaited; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLateResponseToCallRetiredByCloseIsDropped(t *testing.T) {
+	reported := make(chan error, 4)
+	reads := make(chan streamReadResult, 4)
+	started, release := make(chan struct{}), make(chan struct{})
+
+	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+		Reader:          &streamChannelReader{ch: reads},
+		Writer:          discardWriter{},
+		Closer:          noopCloser{},
+		OnInternalError: func(err error) { reported <- err },
+		Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
+			return jsonrpc2.HandlerFunc(func(context.Context, *jsonrpc2.Request) (any, error) {
+				close(started)
+				<-release
+				return "ok", nil
+			})
+		},
+	})
+
+	reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(100), Method: "hold"}}
+	<-started
+	call := conn.Call(context.Background(), "slow", nil)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- conn.Close() }()
+
+	if err := call.Await(context.Background(), nil); !errors.Is(err, jsonrpc2.ErrClientClosing) {
+		t.Fatalf("Await() = %v, want ErrClientClosing", err)
+	}
+	reads <- streamReadResult{msg: &jsonrpc2.Response{ID: call.ID(), Result: json.RawMessage(`"late"`)}}
+	close(release)
+	reads <- streamReadResult{err: io.EOF}
+
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	close(reported)
+	for err := range reported {
+		t.Fatalf("unexpected internal error: %v", err)
 	}
 }

@@ -4,7 +4,10 @@
 
 package jsonrpc2
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
 
 // types used in jsonrpc 2 from the spec: https://www.jsonrpc.org/specification
 
@@ -25,12 +28,16 @@ var (
 	// server being temporarily unable to accept any new messages.
 	ErrServerOverloaded = NewError(-32000, "JSON RPC overloaded")
 	// ErrUnknown should be used for all non coded errors.
-	ErrUnknown = NewError(-32001, "JSON RPC unknown error")
-	// ErrServerClosing is returned for calls that arrive while the server is closing.
-	ErrServerClosing = NewError(-32002, "JSON RPC server is closing")
-	// ErrClientClosing is a dummy error returned for calls initiated while the client is closing.
-	ErrClientClosing = NewError(-32003, "JSON RPC client is closing")
+	ErrUnknown = NewError(codeUnknown, "JSON RPC unknown error")
+	// ErrServerClosing is returned for calls that arrive while the server is closing. In ACP, -32002 to -32004 have
+	// other meanings.
+	ErrServerClosing = NewError(-32099, "JSON RPC server is closing")
+	// ErrClientClosing is returned for calls initiated while the client is closing. It never comes from the peer, so it
+	// isn't a WireError, whose code could be taken for one of the peer's.
+	ErrClientClosing = errors.New("JSON RPC client is closing")
 )
+
+const codeUnknown int64 = -32001
 
 // NOTE: json.RawMessage is used instead of []byte so that we can unmarshal the json later when we know the type
 
@@ -86,8 +93,5 @@ func (err *WireError) Error() string {
 // checks if error and code are the same
 func (err *WireError) Is(other error) bool {
 	w, ok := other.(*WireError)
-	if !ok || w == nil {
-		return false
-	}
-	return err.Code == w.Code
+	return err != nil && ok && w != nil && err.Code == w.Code
 }
