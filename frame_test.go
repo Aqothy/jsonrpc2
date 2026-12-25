@@ -222,6 +222,15 @@ func TestHeaderFramerEdgeCases(t *testing.T) {
 	}
 }
 
+// Without a size limit, the peer's word for the length must not crash the process.
+func TestHeaderFramerImpossibleLength(t *testing.T) {
+	in := strings.NewReader("Content-Length: 4611686018427387904\r\n\r\n")
+	reader, _ := HeaderFramer{MaxMessageBytes: -1}.Frame(&mockRWC{in, io.Discard})
+	if msg, err := reader.Read(context.Background()); err == nil {
+		t.Fatalf("read %v", msg)
+	}
+}
+
 func BenchmarkEncodeMessage(b *testing.B) {
 	msg, _ := NewCall(Int64ID(42), "textDocument/didChange", json.RawMessage(`{"textDocument":{"uri":"file:///a.go","version":7},"contentChanges":[{"text":"package main\n"}]}`))
 	b.ReportAllocs()

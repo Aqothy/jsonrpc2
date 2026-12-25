@@ -206,7 +206,7 @@ func (r *headerReader) Read(ctx context.Context) (Message, error) {
 	if contentLength == 0 {
 		return nil, errors.New("missing Content-Length header")
 	}
-	if (r.max > 0 && contentLength > int64(r.max)) || contentLength > math.MaxInt {
+	if (r.max > 0 && contentLength > int64(r.max)) || contentLength > math.MaxInt32 {
 		return nil, ErrMessageTooLarge
 	}
 

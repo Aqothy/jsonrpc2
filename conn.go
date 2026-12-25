@@ -108,8 +108,8 @@ type Connection struct {
 	state   inFlightState // accessed only in updateInFlight
 	done    chan struct{} // closed (under stateMu) when state.closed is true and all goroutines have completed
 
-	writer         chan Writer // 1-buffered; stores the writer when not in use
-	cancelIncoming context.CancelCauseFunc
+	writer         chan Writer             // 1-buffered; stores the writer when not in use
+	cancelIncoming context.CancelCauseFunc // ends the Context of all incoming calls and notifications
 
 	handler Handler
 
@@ -377,9 +377,8 @@ func (c *Connection) handleAsync() {
 		}
 
 		// Only deliver a call to the Handler if not already canceled.
-		// Already-read notifications are still delivered with their canceled
-		// context so they are not silently lost on EOF, while handlers that
-		// respect ctx.Done() exit immediately.
+		// Notifications read before Close are still delivered, with their
+		// canceled context, so they are not silently lost.
 		if err := req.ctx.Err(); err != nil && req.IsCall() {
 			if cause := context.Cause(req.ctx); cause != nil {
 				err = cause
@@ -488,10 +487,7 @@ func (c *Connection) readIncoming(ctx, reqCtx context.Context, reader Reader, pr
 		}
 		s.outgoingCalls = nil
 
-		// Cancel all incoming requests (calls and notifications) still in flight:
-		// with the reader gone the peer can no longer cancel them and is most
-		// likely gone, so parked handlers have nothing useful left to do.
-		c.cancelIncoming(fmt.Errorf("%w: %w", ErrServerClosing, err))
+		s.cancelCalls(fmt.Errorf("%w: %w", ErrServerClosing, err))
 	})
 }
 
@@ -535,12 +531,12 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 	// if ctx.Err() is non-nil, the error is likely due to the context being
 	// canceled, so we shouldn't treat it as a connection error, but if err != nil
 	// and ctx.Err() == nil, then the call to write failed
-	// and we should cancel incoming handlers
+	// and we should cancel incoming calls
 	if err != nil && ctx.Err() == nil {
 		c.updateInFlight(func(s *inFlightState) {
 			if s.writeErr == nil {
 				s.writeErr = err
-				c.cancelIncoming(fmt.Errorf("%w: %w", ErrServerClosing, err))
+				s.cancelCalls(fmt.Errorf("%w: %w", ErrServerClosing, err))
 			}
 		})
 	}
@@ -689,6 +685,15 @@ type inFlightState struct {
 	// The queue does not include the request currently being handled (if any).
 	handlerQueue   []*incomingRequest
 	handlerRunning bool
+}
+
+// cancelCalls cancels the incoming calls once the peer is most likely gone: nobody is left to answer. Notifications
+// aren't cancelled, since what the peer sent before it left still counts. A handler of one that waits for its Context
+// holds the connection open until Close.
+func (s *inFlightState) cancelCalls(cause error) {
+	for _, req := range s.incomingByID {
+		req.cancel(cause)
+	}
 }
 
 func (s *inFlightState) idle() bool {

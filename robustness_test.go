@@ -338,79 +338,49 @@ func TestDuplicateInFlightRequestID(t *testing.T) {
 	}
 }
 
-func TestNotificationHandlerCancelledOnShutdown(t *testing.T) {
-	writeErr := errors.New("broken pipe")
-	for _, mode := range []string{"eof", "close", "writeErr"} {
-		t.Run(mode, func(t *testing.T) {
-			reads := make(chan streamReadResult, 4)
-			closed := make(chan struct{})
-			started := make(chan struct{})
-			delivered := make(chan struct{})
-			cause := make(chan error, 1)
-
-			var writer jsonrpc2.Writer = discardWriter{}
-			if mode == "writeErr" {
-				writer = writerFunc(func(context.Context, jsonrpc2.Message) error { return writeErr })
+// A peer may send its last notifications and exit. They still count, so a handler that stops when its context ends has
+// to get through them.
+func TestNotificationsBeforeEOFAreHandled(t *testing.T) {
+	const sent = 50
+	handled := 0
+	conn := jsonrpc2.NewStreamConnection(context.Background(), rwc{strings.NewReader(strings.Repeat(`{"jsonrpc":"2.0","method":"n"}`+"\n", sent))}, jsonrpc2.ConnectionOptions{
+		Framer: jsonrpc2.NewNdFramer(),
+		Handler: jsonrpc2.HandlerFunc(func(ctx context.Context, _ *jsonrpc2.Request) (any, error) {
+			if ctx.Err() == nil {
+				handled++
 			}
+			return nil, nil
+		}),
+	})
+	assertCompletes(t, conn.Wait)
+	if handled != sent {
+		t.Errorf("%d of %d were handled with a live context", handled, sent)
+	}
+}
 
-			conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
-				Reader: readerFunc(func(context.Context) (jsonrpc2.Message, error) {
-					select {
-					case v := <-reads:
-						return v.msg, v.err
-					case <-closed:
-						return nil, io.EOF
-					}
-				}),
-				Writer: writer,
-				Closer: closeFunc(func() error { close(closed); return nil }),
-				Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
-					return jsonrpc2.HandlerFunc(func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-						if req.Method == "queued" {
-							close(delivered)
-							return nil, nil
-						}
-						if mode == "writeErr" {
-							jsonrpc2.Async(ctx)
-						}
-						close(started)
-						<-ctx.Done()
-						cause <- context.Cause(ctx)
-						return nil, nil
-					})
-				},
+// Close waits for the handlers, so it has to stop one that would wait for ever.
+func TestCloseCancelsNotificationHandlers(t *testing.T) {
+	reads := make(chan streamReadResult, 2)
+	started := make(chan struct{})
+	var cause error
+	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+		Reader: &streamChannelReader{ch: reads},
+		Writer: discardWriter{},
+		Closer: closeFunc(func() error { reads <- streamReadResult{err: io.EOF}; return nil }),
+		Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
+			return jsonrpc2.HandlerFunc(func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+				close(started)
+				<-ctx.Done()
+				cause = context.Cause(ctx)
+				return nil, nil
 			})
-
-			reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "park"}}
-			<-started
-			switch mode {
-			case "eof":
-				reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "queued"}}
-				reads <- streamReadResult{err: io.EOF}
-				assertCompletes(t, conn.Wait)
-				select {
-				case <-delivered:
-				default:
-					t.Fatal("notification read before EOF was not delivered")
-				}
-			case "close":
-				assertCompletes(t, conn.Close)
-			case "writeErr":
-				_ = conn.Notify(context.Background(), "trigger", nil)
-				assertCompletes(t, conn.Close)
-			}
-
-			got := <-cause
-			if !errors.Is(got, jsonrpc2.ErrServerClosing) {
-				t.Fatalf("cause = %v, want ErrServerClosing", got)
-			}
-			if mode == "eof" && !errors.Is(got, io.EOF) {
-				t.Fatalf("cause = %v, want io.EOF", got)
-			}
-			if mode == "writeErr" && !errors.Is(got, writeErr) {
-				t.Fatalf("cause = %v, want %v", got, writeErr)
-			}
-		})
+		},
+	})
+	reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "park"}}
+	<-started
+	assertCompletes(t, conn.Close)
+	if !errors.Is(cause, jsonrpc2.ErrServerClosing) {
+		t.Fatalf("cause = %v, want ErrServerClosing", cause)
 	}
 }
 
@@ -558,11 +528,3 @@ func mustDecode(t *testing.T, data []byte) jsonrpc2.Message {
 	}
 	return msg
 }
-
-type readerFunc func(context.Context) (jsonrpc2.Message, error)
-
-func (f readerFunc) Read(ctx context.Context) (jsonrpc2.Message, error) { return f(ctx) }
-
-type writerFunc func(context.Context, jsonrpc2.Message) error
-
-func (f writerFunc) Write(ctx context.Context, msg jsonrpc2.Message) error { return f(ctx, msg) }
