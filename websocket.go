@@ -35,6 +35,9 @@ func (r *wsReader) Read(ctx context.Context) (Message, error) {
 }
 
 func (w *wsWriter) Write(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	data, err := EncodeMessage(msg)
 	if err != nil {
 		return fmt.Errorf("marshaling websocket message: %w", err)
@@ -58,11 +61,6 @@ func NewWebSocketConnection(ctx context.Context, ws WebSocket, handler Handler) 
 }
 
 func NewWebSocketConnectionWithOptions(ctx context.Context, ws WebSocket, opts WebSocketConnectionOptions) *Connection {
-	handler := opts.Handler
-	if handler == nil {
-		handler = defaultHandler{}
-	}
-
 	reader, writer := NewWebSocketTransport(ws)
 	return NewConnection(ctx, ConnectionConfig{
 		Reader:              reader,
@@ -73,7 +71,7 @@ func NewWebSocketConnectionWithOptions(ctx context.Context, ws WebSocket, opts W
 		OnInternalError:     opts.OnInternalError,
 		OnNotificationError: opts.OnNotificationError,
 		Bind: func(*Connection) Handler {
-			return handler
+			return opts.Handler
 		},
 	})
 }
