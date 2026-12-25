@@ -51,11 +51,13 @@ type ConnectionConfig struct {
 // NewConnection creates a connection from fully constructed transport pieces.
 func NewConnection(ctx context.Context, cfg ConnectionConfig) *Connection {
 	ctx = context.WithoutCancel(ctx)
+	reqCtx, cancelIncoming := context.WithCancelCause(ctx)
 
 	c := &Connection{
 		state:               inFlightState{closer: cfg.Closer},
 		done:                make(chan struct{}),
 		writer:              make(chan Writer, 1),
+		cancelIncoming:      cancelIncoming,
 		onDone:              cfg.OnDone,
 		onInternalError:     cfg.OnInternalError,
 		onNotificationError: cfg.OnNotificationError,
@@ -68,7 +70,7 @@ func NewConnection(ctx context.Context, cfg ConnectionConfig) *Connection {
 		c.handler = defaultHandler{}
 	}
 	c.writer <- cfg.Writer
-	c.start(ctx, cfg.Reader, cfg.Preempter)
+	c.start(ctx, reqCtx, cfg.Reader, cfg.Preempter)
 
 	return c
 }
@@ -80,10 +82,6 @@ func NewStreamConnection(ctx context.Context, rwc io.ReadWriteCloser, opts Conne
 	if framer == nil {
 		framer = NewHeaderFramer()
 	}
-	handler := opts.Handler
-	if handler == nil {
-		handler = defaultHandler{}
-	}
 	reader, writer := framer.Frame(rwc)
 	return NewConnection(ctx, ConnectionConfig{
 		Reader:              reader,
@@ -94,7 +92,7 @@ func NewStreamConnection(ctx context.Context, rwc io.ReadWriteCloser, opts Conne
 		OnInternalError:     opts.OnInternalError,
 		OnNotificationError: opts.OnNotificationError,
 		Bind: func(*Connection) Handler {
-			return handler
+			return opts.Handler
 		},
 	})
 }
@@ -110,7 +108,8 @@ type Connection struct {
 	state   inFlightState // accessed only in updateInFlight
 	done    chan struct{} // closed (under stateMu) when state.closed is true and all goroutines have completed
 
-	writer chan Writer // 1-buffered; stores the writer when not in use
+	writer         chan Writer // 1-buffered; stores the writer when not in use
+	cancelIncoming context.CancelCauseFunc
 
 	handler Handler
 
@@ -148,6 +147,11 @@ func (c *Connection) CallThen(ctx context.Context, method string, params any, on
 	call, err := NewCall(ac.id, method, params)
 	if err != nil {
 		ac.retire(&Response{ID: id, Error: fmt.Errorf("marshaling call parameters: %w", err)})
+		return ac
+	}
+
+	if err := ctx.Err(); err != nil {
+		ac.retire(&Response{ID: id, Error: err})
 		return ac
 	}
 
@@ -205,6 +209,9 @@ func (c *Connection) Respond(id ID, result any, err error) error {
 	var req *incomingRequest
 	c.updateInFlight(func(s *inFlightState) {
 		req = s.incomingByID[id]
+		if req != nil {
+			delete(s.incomingByID, id)
+		}
 	})
 	if req == nil {
 		return c.internalErrorf("Request not found for ID %v", id)
@@ -227,13 +234,14 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 	}
 
 	var err error
+	var duplicateID bool
 	c.updateInFlight(func(s *inFlightState) {
 		s.incoming++
 
 		if req.IsCall() {
 			if s.incomingByID[req.ID] != nil {
 				err = fmt.Errorf("%w: request ID %v already in use", ErrInvalidRequest, req.ID)
-				req.ID = ID{} // Don't misattribute this error to the existing request.
+				duplicateID = true
 				return
 			}
 
@@ -246,6 +254,11 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 		}
 	})
 
+	if duplicateID {
+		_ = c.write(context.WithoutCancel(req.ctx), &Response{Error: err})
+		c.finishIncoming(req)
+		return
+	}
 	if err != nil {
 		c.processResult("acceptRequest", req, nil, err)
 		return
@@ -253,10 +266,6 @@ func (c *Connection) acceptRequest(ctx context.Context, msg *Request, preempter 
 
 	if preempter != nil {
 		result, err := preempter.Preempt(req.ctx, req.Request)
-		if req.IsCall() && errors.Is(err, ErrAsyncResponse) {
-			return
-		}
-
 		if !errors.Is(err, ErrNotHandled) {
 			c.processResult("Preempt", req, result, err)
 			return
@@ -310,7 +319,9 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		}
 
 		c.updateInFlight(func(s *inFlightState) {
-			delete(s.incomingByID, req.ID)
+			if s.incomingByID[req.ID] == req {
+				delete(s.incomingByID, req.ID)
+			}
 		})
 
 		if respErr == nil {
@@ -324,7 +335,7 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 			err = c.internalErrorf("%#v returned a non-nil result for a %q Request without an ID", from, req.Method)
 			retErr = errors.Join(retErr, err)
 		} else if err != nil {
-			err = fmt.Errorf("%w: %q notification failed: %v", ErrInternal, req.Method, err)
+			err = fmt.Errorf("%w: %q notification failed: %w", ErrInternal, req.Method, err)
 			retErr = errors.Join(retErr, err)
 		}
 		if err != nil {
@@ -332,15 +343,18 @@ func (c *Connection) processResult(from any, req *incomingRequest, result any, e
 		}
 	}
 
+	c.finishIncoming(req)
+	return retErr
+}
+
+func (c *Connection) finishIncoming(req *incomingRequest) {
 	req.cancel(context.Canceled)
 	c.updateInFlight(func(s *inFlightState) {
 		if s.incoming == 0 {
-			panic("jsonrpc2_v2: processResult called when incoming count is already zero")
+			panic("jsonrpc2: finishIncoming called when incoming count is already zero")
 		}
 		s.incoming--
 	})
-
-	return retErr
 }
 
 func (c *Connection) handleAsync() {
@@ -348,7 +362,12 @@ func (c *Connection) handleAsync() {
 		var req *incomingRequest
 		c.updateInFlight(func(s *inFlightState) {
 			if len(s.handlerQueue) > 0 {
-				req, s.handlerQueue = s.handlerQueue[0], s.handlerQueue[1:]
+				req = s.handlerQueue[0]
+				s.handlerQueue[0] = nil
+				s.handlerQueue = s.handlerQueue[1:]
+				if len(s.handlerQueue) == 0 {
+					s.handlerQueue = nil
+				}
 			} else {
 				s.handlerRunning = false
 			}
@@ -357,8 +376,11 @@ func (c *Connection) handleAsync() {
 			return
 		}
 
-		// Only deliver to the Handler if not already canceled.
-		if err := req.ctx.Err(); err != nil {
+		// Only deliver a call to the Handler if not already canceled.
+		// Already-read notifications are still delivered with their canceled
+		// context so they are not silently lost on EOF, while handlers that
+		// respect ctx.Done() exit immediately.
+		if err := req.ctx.Err(); err != nil && req.IsCall() {
 			if cause := context.Cause(req.ctx); cause != nil {
 				err = cause
 			}
@@ -404,7 +426,7 @@ type releaser struct {
 
 func (r *releaser) release() { r.once.Do(func() { close(r.ch) }) }
 
-func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter Preempter) {
+func (c *Connection) readIncoming(ctx, reqCtx context.Context, reader Reader, preempter Preempter) {
 	var err error
 
 	for {
@@ -425,7 +447,7 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 
 		switch msg := msg.(type) {
 		case *Request:
-			c.acceptRequest(ctx, msg, preempter)
+			c.acceptRequest(reqCtx, msg, preempter)
 		case *Response:
 			var ac *PendingCall
 			c.updateInFlight(func(s *inFlightState) {
@@ -466,13 +488,10 @@ func (c *Connection) readIncoming(ctx context.Context, reader Reader, preempter 
 		}
 		s.outgoingCalls = nil
 
-		// Cancel incoming requests still in flight: with the reader gone the
-		// peer can no longer cancel them, and is most likely gone, so parked
-		// handlers have nothing useful left to do.
-		cause := fmt.Errorf("%w: %w", ErrServerClosing, err)
-		for _, r := range s.incomingByID {
-			r.cancel(cause)
-		}
+		// Cancel all incoming requests (calls and notifications) still in flight:
+		// with the reader gone the peer can no longer cancel them and is most
+		// likely gone, so parked handlers have nothing useful left to do.
+		c.cancelIncoming(fmt.Errorf("%w: %w", ErrServerClosing, err))
 	})
 }
 
@@ -482,7 +501,7 @@ func isMalformedMessage(err error) bool {
 	return errors.Is(err, ErrParse) || errors.Is(err, ErrInvalidRequest)
 }
 
-func (c *Connection) start(ctx context.Context, reader Reader, preempter Preempter) {
+func (c *Connection) start(ctx, reqCtx context.Context, reader Reader, preempter Preempter) {
 	c.updateInFlight(func(s *inFlightState) {
 		select {
 		case <-c.done:
@@ -496,11 +515,14 @@ func (c *Connection) start(ctx context.Context, reader Reader, preempter Preempt
 		// (If the Binder closed the Connection already, this should error out and
 		// return almost immediately.)
 		s.reading = true
-		go c.readIncoming(ctx, reader, preempter)
+		go c.readIncoming(ctx, reqCtx, reader, preempter)
 	})
 }
 
 func (c *Connection) write(ctx context.Context, msg Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var writer Writer
 	select {
 	case writer = <-c.writer:
@@ -511,17 +533,14 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 	err := writer.Write(ctx, msg)
 
 	// if ctx.Err() is non-nil, the error is likely due to the context being
-	// canceled, so we shouldn't treat it as a connection error, but if err !=
-	// and ctx.Err() == nil, then call to write failed
-	// and we should cancel incoming calls
+	// canceled, so we shouldn't treat it as a connection error, but if err != nil
+	// and ctx.Err() == nil, then the call to write failed
+	// and we should cancel incoming handlers
 	if err != nil && ctx.Err() == nil {
 		c.updateInFlight(func(s *inFlightState) {
 			if s.writeErr == nil {
 				s.writeErr = err
-				cause := fmt.Errorf("%w: %w", ErrServerClosing, err)
-				for _, r := range s.incomingByID {
-					r.cancel(cause)
-				}
+				c.cancelIncoming(fmt.Errorf("%w: %w", ErrServerClosing, err))
 			}
 		})
 	}
@@ -531,6 +550,11 @@ func (c *Connection) write(ctx context.Context, msg Message) error {
 
 // Notify invokes the target method, has no id and doesn't expect a response.
 func (c *Connection) Notify(ctx context.Context, method string, params any) (err error) {
+	notify, err := NewNotification(method, params)
+	if err != nil {
+		return fmt.Errorf("marshaling notify parameters: %w", err)
+	}
+
 	attempted := false
 
 	defer func() {
@@ -557,11 +581,6 @@ func (c *Connection) Notify(ctx context.Context, method string, params any) (err
 		return err
 	}
 
-	notify, err := NewNotification(method, params)
-	if err != nil {
-		return fmt.Errorf("marshaling notify parameters: %w", err)
-	}
-
 	return c.write(ctx, notify)
 }
 
@@ -572,7 +591,7 @@ func (c *Connection) internalErrorf(format string, args ...any) error {
 	}
 	c.onInternalError(err)
 
-	return fmt.Errorf("%w: %v", ErrInternal, err)
+	return fmt.Errorf("%w: %w", ErrInternal, err)
 }
 
 // Cancel cancels the Context passed to the Handle call for the inbound message
@@ -630,9 +649,7 @@ func (c *Connection) wait(reportIOErrors bool) error {
 func (c *Connection) Close() error {
 	c.updateInFlight(func(s *inFlightState) {
 		s.connClosing = true
-		for _, r := range s.incomingByID {
-			r.cancel(ErrServerClosing)
-		}
+		c.cancelIncoming(ErrServerClosing)
 		for id, ac := range s.outgoingCalls {
 			ac.retire(&Response{ID: id, Error: ErrClientClosing})
 		}
@@ -706,7 +723,7 @@ func (c *Connection) updateInFlight(f func(*inFlightState)) {
 		// that and avoided making any updates that would cause the state to be
 		// non-idle.)
 		if !s.idle() {
-			panic("jsonrpc2_v2: updateInFlight transitioned to non-idle when already done")
+			panic("jsonrpc2: updateInFlight transitioned to non-idle when already done")
 		}
 
 		return

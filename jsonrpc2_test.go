@@ -352,7 +352,7 @@ func TestNotificationErrorReportsNotificationError(t *testing.T) {
 
 	select {
 	case err := <-reported:
-		if !strings.Contains(err.Error(), "notification failed") || !strings.Contains(err.Error(), notifyErr.Error()) {
+		if !errors.Is(err, notifyErr) || !errors.Is(err, jsonrpc2.ErrInternal) {
 			t.Fatalf("reported error = %v, want notification failure wrapping %v", err, notifyErr)
 		}
 	default:

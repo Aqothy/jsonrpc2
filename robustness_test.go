@@ -264,6 +264,156 @@ func TestCallThenRunsBeforeTheNextMessage(t *testing.T) {
 	}
 }
 
+func TestDuplicateInFlightRequestID(t *testing.T) {
+	for _, cancelOrig := range []bool{false, true} {
+		name := "complete"
+		if cancelOrig {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			reads := make(chan streamReadResult, 8)
+			writer := newCaptureTestWriter()
+			started, release := make(chan struct{}), make(chan struct{})
+			var calls, unexpected int
+
+			conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+				Reader:              &streamChannelReader{ch: reads},
+				Writer:              writer,
+				Closer:              noopCloser{},
+				OnInternalError:     func(error) { unexpected++ },
+				OnNotificationError: func(error) { unexpected++ },
+				Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
+					return jsonrpc2.HandlerFunc(func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+						jsonrpc2.Async(ctx)
+						if req.Method != "slow" {
+							return "ok", nil
+						}
+						calls++
+						if calls == 1 {
+							close(started)
+						}
+						select {
+						case <-release:
+							return "done", nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					})
+				},
+			})
+
+			reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(5), Method: "slow"}}
+			<-started
+			reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(5), Method: "slow"}}
+
+			dup := (<-writer.ch).(*jsonrpc2.Response)
+			if dup.ID.IsValid() || !errors.Is(dup.Error, jsonrpc2.ErrInvalidRequest) {
+				t.Fatalf("duplicate-ID response = %+v, want null ID and ErrInvalidRequest", dup)
+			}
+
+			if cancelOrig {
+				conn.Cancel(jsonrpc2.Int64ID(5))
+			} else {
+				close(release)
+			}
+			orig := (<-writer.ch).(*jsonrpc2.Response)
+			if orig.ID != jsonrpc2.Int64ID(5) || (cancelOrig && !errors.Is(orig.Error, context.Canceled)) || (!cancelOrig && orig.Error != nil) {
+				t.Fatalf("original response = %+v", orig)
+			}
+
+			// Reusing ID 5 after the original finishes succeeds.
+			reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(5), Method: "fast"}}
+			if reuse := (<-writer.ch).(*jsonrpc2.Response); reuse.ID != jsonrpc2.Int64ID(5) || reuse.Error != nil {
+				t.Fatalf("reuse response = %+v", reuse)
+			}
+
+			reads <- streamReadResult{err: io.EOF}
+			if err := conn.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 || unexpected != 0 {
+				t.Fatalf("calls=%d unexpected=%d, want 1 and 0", calls, unexpected)
+			}
+		})
+	}
+}
+
+func TestNotificationHandlerCancelledOnShutdown(t *testing.T) {
+	writeErr := errors.New("broken pipe")
+	for _, mode := range []string{"eof", "close", "writeErr"} {
+		t.Run(mode, func(t *testing.T) {
+			reads := make(chan streamReadResult, 4)
+			closed := make(chan struct{})
+			started := make(chan struct{})
+			delivered := make(chan struct{})
+			cause := make(chan error, 1)
+
+			var writer jsonrpc2.Writer = discardWriter{}
+			if mode == "writeErr" {
+				writer = writerFunc(func(context.Context, jsonrpc2.Message) error { return writeErr })
+			}
+
+			conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+				Reader: readerFunc(func(context.Context) (jsonrpc2.Message, error) {
+					select {
+					case v := <-reads:
+						return v.msg, v.err
+					case <-closed:
+						return nil, io.EOF
+					}
+				}),
+				Writer: writer,
+				Closer: closeFunc(func() error { close(closed); return nil }),
+				Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
+					return jsonrpc2.HandlerFunc(func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
+						if req.Method == "queued" {
+							close(delivered)
+							return nil, nil
+						}
+						if mode == "writeErr" {
+							jsonrpc2.Async(ctx)
+						}
+						close(started)
+						<-ctx.Done()
+						cause <- context.Cause(ctx)
+						return nil, nil
+					})
+				},
+			})
+
+			reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "park"}}
+			<-started
+			switch mode {
+			case "eof":
+				reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "queued"}}
+				reads <- streamReadResult{err: io.EOF}
+				assertCompletes(t, conn.Wait)
+				select {
+				case <-delivered:
+				default:
+					t.Fatal("notification read before EOF was not delivered")
+				}
+			case "close":
+				assertCompletes(t, conn.Close)
+			case "writeErr":
+				_ = conn.Notify(context.Background(), "trigger", nil)
+				assertCompletes(t, conn.Close)
+			}
+
+			got := <-cause
+			if !errors.Is(got, jsonrpc2.ErrServerClosing) {
+				t.Fatalf("cause = %v, want ErrServerClosing", got)
+			}
+			if mode == "eof" && !errors.Is(got, io.EOF) {
+				t.Fatalf("cause = %v, want io.EOF", got)
+			}
+			if mode == "writeErr" && !errors.Is(got, writeErr) {
+				t.Fatalf("cause = %v, want %v", got, writeErr)
+			}
+		})
+	}
+}
+
 func TestLateResponseToCallRetiredByCloseIsDropped(t *testing.T) {
 	reported := make(chan error, 4)
 	reads := make(chan streamReadResult, 4)
@@ -302,6 +452,55 @@ func TestLateResponseToCallRetiredByCloseIsDropped(t *testing.T) {
 	close(reported)
 	for err := range reported {
 		t.Fatalf("unexpected internal error: %v", err)
+	}
+}
+
+func TestConcurrentRespondOnlyAnswersOnce(t *testing.T) {
+	reads := make(chan streamReadResult, 2)
+	writer := newCaptureTestWriter()
+	started := make(chan struct{})
+
+	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
+		Reader:          &streamChannelReader{ch: reads},
+		Writer:          writer,
+		Closer:          noopCloser{},
+		OnInternalError: func(error) {},
+		Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
+			return jsonrpc2.HandlerFunc(func(context.Context, *jsonrpc2.Request) (any, error) {
+				close(started)
+				return nil, jsonrpc2.ErrAsyncResponse
+			})
+		},
+	})
+
+	reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(1), Method: "async"}}
+	<-started
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-start
+			errs <- conn.Respond(jsonrpc2.Int64ID(1), "ok", nil)
+		}()
+	}
+	close(start)
+
+	var okCount int
+	for range 2 {
+		if <-errs == nil {
+			okCount++
+		}
+	}
+	if okCount != 1 {
+		t.Fatalf("Respond succeeded %d times, want 1", okCount)
+	}
+	reads <- streamReadResult{err: io.EOF}
+	if err := conn.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.ch) != 1 {
+		t.Fatalf("wrote %d responses, want 1", len(writer.ch))
 	}
 }
 
@@ -359,3 +558,11 @@ func mustDecode(t *testing.T, data []byte) jsonrpc2.Message {
 	}
 	return msg
 }
+
+type readerFunc func(context.Context) (jsonrpc2.Message, error)
+
+func (f readerFunc) Read(ctx context.Context) (jsonrpc2.Message, error) { return f(ctx) }
+
+type writerFunc func(context.Context, jsonrpc2.Message) error
+
+func (f writerFunc) Write(ctx context.Context, msg jsonrpc2.Message) error { return f(ctx, msg) }
