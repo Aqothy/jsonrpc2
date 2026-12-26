@@ -204,9 +204,7 @@ func (c *Connection) Respond(id ID, result any, err error) error {
 	var req *incomingRequest
 	c.updateInFlight(func(s *inFlightState) {
 		req = s.incomingByID[id]
-		if req != nil {
-			delete(s.incomingByID, id)
-		}
+		delete(s.incomingByID, id)
 	})
 	if req == nil {
 		return c.internalErrorf("Request not found for ID %v", id)
@@ -371,10 +369,7 @@ func (c *Connection) handleAsync() {
 		// Only deliver a call to the Handler if not already canceled.
 		// Notifications read before Close are still delivered, with their
 		// canceled context, so they are not silently lost.
-		if err := req.ctx.Err(); err != nil && req.IsCall() {
-			if cause := context.Cause(req.ctx); cause != nil {
-				err = cause
-			}
+		if err := context.Cause(req.ctx); err != nil && req.IsCall() {
 			c.processResult("handleAsync", req, nil, err)
 			continue
 		}
@@ -442,9 +437,8 @@ func (c *Connection) readIncoming(ctx, reqCtx context.Context, reader Reader, pr
 		case *Response:
 			var ac *PendingCall
 			c.updateInFlight(func(s *inFlightState) {
-				if ac = s.outgoingCalls[msg.ID]; ac != nil {
-					delete(s.outgoingCalls, msg.ID)
-				}
+				ac = s.outgoingCalls[msg.ID]
+				delete(s.outgoingCalls, msg.ID)
 			})
 			// Outside the state lock: onResponse is the caller's code, and like
 			// internalErrorf it could call back into the connection.

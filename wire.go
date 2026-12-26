@@ -60,8 +60,7 @@ type wireResponse struct {
 	Error      *WireError      `json:"error,omitempty"`
 }
 
-// wireIncoming decodes any incoming message. Members are raw so a missing
-// member can be told apart from an explicit null.
+// wireIncoming decodes any incoming message.
 type wireIncoming struct {
 	RPCVersion *string         `json:"jsonrpc"`
 	ID         json.RawMessage `json:"id"`

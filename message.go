@@ -195,12 +195,7 @@ func (msg *Response) wire() any {
 }
 
 func toWireError(err error) *WireError {
-	if err == nil {
-		// no error, the response is complete
-		return nil
-	}
 	if w, ok := err.(*WireError); ok {
-		// already a wire error, just use it
 		return w
 	}
 	result := &WireError{Code: codeUnknown, Message: err.Error()}

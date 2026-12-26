@@ -161,7 +161,6 @@ func (r *headerReader) Read(ctx context.Context) (Message, error) {
 
 	var contentLength int64
 	headerBytes := 0
-	firstLine := true
 
 	for {
 		remaining := maxHeaderBytes - headerBytes
@@ -171,14 +170,13 @@ func (r *headerReader) Read(ctx context.Context) (Message, error) {
 		line, err := readBoundedLine(r.in, remaining)
 		if err != nil {
 			if err == io.EOF {
-				if firstLine && len(line) == 0 {
+				if headerBytes == 0 && len(line) == 0 {
 					return nil, io.EOF
 				}
 				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, err
 		}
-		firstLine = false
 		headerBytes += len(line)
 
 		line = bytes.TrimRight(line, "\r\n")

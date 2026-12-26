@@ -507,7 +507,11 @@ func TestDecodeEdgeCasesAndCodec(t *testing.T) {
 	base := &jsonrpc2.WireError{Code: -32042, Message: "base", Data: json.RawMessage(`{"k":"v"}`)}
 	resp, _ := jsonrpc2.NewResponse(jsonrpc2.Int64ID(1), nil, errors.Join(errors.New("outer"), base))
 	wire, _ = jsonrpc2.EncodeMessage(resp)
-	gotResp := mustDecode(t, wire).(*jsonrpc2.Response)
+	gotMsg, err := jsonrpc2.DecodeMessage(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotResp := gotMsg.(*jsonrpc2.Response)
 	var gotWire *jsonrpc2.WireError
 	if !errors.As(gotResp.Error, &gotWire) || gotWire.Code != -32042 || string(gotWire.Data) != `{"k":"v"}` {
 		t.Fatalf("decoded error = %#v, want code -32042 with data", gotResp.Error)
@@ -516,13 +520,4 @@ func TestDecodeEdgeCasesAndCodec(t *testing.T) {
 	if nilWire.Is(jsonrpc2.ErrParse) || errors.Is(jsonrpc2.ErrParse, nilWire) {
 		t.Fatal("nil WireError matched ErrParse")
 	}
-}
-
-func mustDecode(t *testing.T, data []byte) jsonrpc2.Message {
-	t.Helper()
-	msg, err := jsonrpc2.DecodeMessage(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return msg
 }
