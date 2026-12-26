@@ -32,8 +32,8 @@ var (
 	// ErrServerClosing is returned for calls that arrive while the server is closing. Its code is one that
 	// protocols on top of JSON-RPC leave alone: -32002 is "not initialized" in LSP and "resource not found" in MCP and ACP.
 	ErrServerClosing = NewError(-32099, "JSON RPC server is closing")
-	// ErrClientClosing is returned for calls initiated while the client is closing. It never comes from the peer, so it
-	// isn't a WireError, whose code could be taken for one of the peer's.
+	// ErrClientClosing is returned for calls that the connection's end leaves without an answer, and for those made
+	// after it. It never comes from the peer, so it isn't a WireError, whose code could be taken for one of the peer's.
 	ErrClientClosing = errors.New("JSON RPC client is closing")
 )
 

@@ -188,6 +188,39 @@ func TestCloseCancelsHandlersAndFailsPendingCalls(t *testing.T) {
 	}
 }
 
+type brokenWriter struct{}
+
+func (brokenWriter) Write(context.Context, jsonrpc2.Message) error { return io.ErrClosedPipe }
+
+// However the peer goes, a call that waits for it ends like one made afterwards.
+func TestLosingThePeerFailsPendingCalls(t *testing.T) {
+	check := func(name string, call *jsonrpc2.PendingCall, cause error) {
+		t.Helper()
+		if err := call.Await(t.Context(), nil); !errors.Is(err, jsonrpc2.ErrClientClosing) || !errors.Is(err, cause) {
+			t.Errorf("%s: Await() = %v, want ErrClientClosing and %v", name, err, cause)
+		}
+	}
+
+	peer, conn := newRawPeer(t, nil)
+	go func() {
+		_, _ = peer.in.ReadBytes('\n')
+		_, _ = io.WriteString(peer.conn, `{"jsonrpc":"2.0","id":1,"res`)
+		_ = peer.conn.Close()
+	}()
+	call := conn.Call(t.Context(), "never_answered", nil)
+	check("in the middle of a message", call, io.ErrUnexpectedEOF)
+	check("made afterwards", conn.Call(t.Context(), "late", nil), io.ErrUnexpectedEOF)
+
+	reads := make(chan streamReadResult, 1)
+	conn = jsonrpc2.NewConnection(t.Context(), jsonrpc2.ConnectionConfig{
+		Reader: &streamChannelReader{ch: reads},
+		Writer: brokenWriter{},
+		Closer: noopCloser{},
+	})
+	check("reads no more", conn.Call(t.Context(), "never_sent", nil), io.ErrClosedPipe)
+	reads <- streamReadResult{err: io.EOF}
+}
+
 func TestFramersEnforceMessageSizeLimit(t *testing.T) {
 	big := `{"jsonrpc":"2.0","method":"` + strings.Repeat("x", 64) + `"}`
 	tests := []struct {
