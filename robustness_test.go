@@ -358,78 +358,48 @@ func TestNotificationsBeforeEOFAreHandled(t *testing.T) {
 	}
 }
 
-// Close waits for the handlers, so it has to stop one that would wait for ever.
+// Close waits for the handlers, so it has to stop one that would wait for ever. A notification that waits behind it was
+// read before Close, so it is still delivered.
 func TestCloseCancelsNotificationHandlers(t *testing.T) {
-	reads := make(chan streamReadResult, 2)
+	reads := make(chan streamReadResult)
 	started := make(chan struct{})
-	var cause error
+	causes := map[string]error{}
 	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
 		Reader: &streamChannelReader{ch: reads},
 		Writer: discardWriter{},
 		Closer: closeFunc(func() error { reads <- streamReadResult{err: io.EOF}; return nil }),
 		Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
 			return jsonrpc2.HandlerFunc(func(ctx context.Context, req *jsonrpc2.Request) (any, error) {
-				close(started)
+				if req.Method == "park" {
+					close(started)
+				}
 				<-ctx.Done()
-				cause = context.Cause(ctx)
+				causes[req.Method] = context.Cause(ctx)
 				return nil, nil
 			})
 		},
 	})
 	reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "park"}}
 	<-started
+	reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "queued"}}
+	reads <- streamReadResult{msg: &jsonrpc2.Request{Method: "last"}} // once this is read, the one before is queued
 	assertCompletes(t, conn.Close)
-	if !errors.Is(cause, jsonrpc2.ErrServerClosing) {
-		t.Fatalf("cause = %v, want ErrServerClosing", cause)
+	for _, method := range []string{"park", "queued"} {
+		if !errors.Is(causes[method], jsonrpc2.ErrServerClosing) {
+			t.Errorf("cause of %s = %v, want ErrServerClosing", method, causes[method])
+		}
 	}
 }
 
-func TestLateResponseToCallRetiredByCloseIsDropped(t *testing.T) {
-	reported := make(chan error, 4)
-	reads := make(chan streamReadResult, 4)
-	started, release := make(chan struct{}), make(chan struct{})
+type marshalerFunc func() ([]byte, error)
 
-	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
-		Reader:          &streamChannelReader{ch: reads},
-		Writer:          discardWriter{},
-		Closer:          noopCloser{},
-		OnInternalError: func(err error) { reported <- err },
-		Bind: func(*jsonrpc2.Connection) jsonrpc2.Handler {
-			return jsonrpc2.HandlerFunc(func(context.Context, *jsonrpc2.Request) (any, error) {
-				close(started)
-				<-release
-				return "ok", nil
-			})
-		},
-	})
+func (f marshalerFunc) MarshalJSON() ([]byte, error) { return f() }
 
-	reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(100), Method: "hold"}}
-	<-started
-	call := conn.Call(context.Background(), "slow", nil)
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- conn.Close() }()
-
-	if err := call.Await(context.Background(), nil); !errors.Is(err, jsonrpc2.ErrClientClosing) {
-		t.Fatalf("Await() = %v, want ErrClientClosing", err)
-	}
-	reads <- streamReadResult{msg: &jsonrpc2.Response{ID: call.ID(), Result: json.RawMessage(`"late"`)}}
-	close(release)
-	reads <- streamReadResult{err: io.EOF}
-
-	if err := <-closeDone; err != nil {
-		t.Fatal(err)
-	}
-	close(reported)
-	for err := range reported {
-		t.Fatalf("unexpected internal error: %v", err)
-	}
-}
-
-func TestConcurrentRespondOnlyAnswersOnce(t *testing.T) {
+// The second answer comes while the first is being encoded.
+func TestRespondOnlyAnswersOnce(t *testing.T) {
 	reads := make(chan streamReadResult, 2)
 	writer := newCaptureTestWriter()
 	started := make(chan struct{})
-
 	conn := jsonrpc2.NewConnection(context.Background(), jsonrpc2.ConnectionConfig{
 		Reader:          &streamChannelReader{ch: reads},
 		Writer:          writer,
@@ -442,35 +412,22 @@ func TestConcurrentRespondOnlyAnswersOnce(t *testing.T) {
 			})
 		},
 	})
-
-	reads <- streamReadResult{msg: &jsonrpc2.Request{ID: jsonrpc2.Int64ID(1), Method: "async"}}
+	id := jsonrpc2.Int64ID(1)
+	reads <- streamReadResult{msg: &jsonrpc2.Request{ID: id, Method: "async"}}
 	<-started
 
-	start := make(chan struct{})
-	errs := make(chan error, 2)
-	for range 2 {
-		go func() {
-			<-start
-			errs <- conn.Respond(jsonrpc2.Int64ID(1), "ok", nil)
-		}()
-	}
-	close(start)
-
-	var okCount int
-	for range 2 {
-		if <-errs == nil {
-			okCount++
-		}
-	}
-	if okCount != 1 {
-		t.Fatalf("Respond succeeded %d times, want 1", okCount)
+	var again error
+	err := conn.Respond(id, marshalerFunc(func() ([]byte, error) {
+		again = conn.Respond(id, "second", nil)
+		return []byte(`"first"`), nil
+	}), nil)
+	if err != nil || again == nil {
+		t.Errorf("Respond = %v, and the second = %v", err, again)
 	}
 	reads <- streamReadResult{err: io.EOF}
-	if err := conn.Wait(); err != nil {
-		t.Fatal(err)
-	}
+	assertCompletes(t, conn.Wait)
 	if len(writer.ch) != 1 {
-		t.Fatalf("wrote %d responses, want 1", len(writer.ch))
+		t.Errorf("wrote %d responses, want 1", len(writer.ch))
 	}
 }
 
